@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Traductor de Señas (FastAPI)</title>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background-color: #121212;
+            color: #e0e0e0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding-top: 30px;
+            margin: 0;
+        }
+
+        #container {
+            position: relative;
+            width: 640px;
+            height: 480px;
+            border: 2px solid #333;
+        }
+
+        #prediction {
+            font-size: 4rem;
+            margin-top: 20px;
+            color: #4CAF50;
+        }
+    </style>
+</head>
+
+<body>
+
+<h1>Traductor de Señas en Tiempo Real (FastAPI)</h1>
+
+<div id="container">
+    <video id="video" autoplay playsinline style="display:none;"></video>
+    <canvas id="output_canvas"></canvas>
+</div>
+
+<h1 id="prediction">...</h1>
+
+<script type="module">
+
+    import {
+        HandLandmarker,
+        FilesetResolver
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.js";
+
+    const HAND_CONNECTIONS = [
+        [0, 1], [1, 2], [2, 3], [3, 4],
+        [0, 5], [5, 6], [6, 7], [7, 8],
+        [5, 9], [9, 10], [10, 11], [11, 12],
+        [9, 13], [13, 14], [14, 15], [15, 16],
+        [13, 17], [17, 18], [18, 19], [19, 20]
+    ];
+
+    function flipLandmarksX(landmarks) {
+        return landmarks.map(p => ({
+            x: 1 - p.x,
+            y: p.y,
+            z: p.z
+        }));
+    }
+
+    function drawHand(ctx, lm) {
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "#00FF00";
+
+        for (const [a, b] of HAND_CONNECTIONS) {
+            ctx.beginPath();
+            ctx.moveTo(lm[a].x * ctx.canvas.width, lm[a].y * ctx.canvas.height);
+            ctx.lineTo(lm[b].x * ctx.canvas.width, lm[b].y * ctx.canvas.height);
+            ctx.stroke();
+        }
+
+        for (const p of lm) {
+            ctx.beginPath();
+            ctx.fillStyle = "#FF0000";
+            ctx.arc(p.x * ctx.canvas.width, p.y * ctx.canvas.height, 4, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    let handLandmarker;
+    let lastApiCall = 0;
+    const API_THROTTLE_MS = 500;
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("output_canvas");
+    const ctx = canvas.getContext("2d");
+    const predictionText = document.getElementById("prediction");
+
+    const API_URL = "http://127.0.0.1:8000/predict";
+
+    async function createHandLandmarker() {
+
+        const vision = await FilesetResolver.forVisionTasks(
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+        );
+
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+                modelAssetPath:
+                    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                delegate: "wasm"
+            },
+            runningMode: "VIDEO",
+            numHands: 1
+        });
+
+        console.log("HandLandmarker listo.");
+    }
+
+    async function startWebcam() {
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 640, height: 480 }
+        });
+
+        video.srcObject = stream;
+
+        video.onloadeddata = () => {
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            requestAnimationFrame(predictWebcam);
+        };
+    }
+
+    async function predictWebcam() {
+
+        if (!handLandmarker) {
+            requestAnimationFrame(predictWebcam);
+            return;
+        }
+
+        const now = performance.now();
+        const results = handLandmarker.detectForVideo(video, now);
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.save();
+        ctx.translate(canvas.width, 0);
+        ctx.scale(-1, 1);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        ctx.restore();
+
+        if (results.landmarks?.length > 0) {
+
+            let lm = flipLandmarksX(results.landmarks[0]);
+
+            drawHand(ctx, lm);
+
+            if (now - lastApiCall > API_THROTTLE_MS) {
+                lastApiCall = now;
+                const flat = lm.flatMap(p => [p.x, p.y, p.z]);
+                callAPI(flat);
+            }
+        }
+
+        requestAnimationFrame(predictWebcam);
+    }
+
+    async function callAPI(landmarks) {
+        try {
+
+            const response = await fetch(API_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ landmarks })
+            });
+
+            const data = await response.json();
+
+            if (!data.error && data.confidence >= 0.8) {
+                predictionText.textContent = data.prediction;
+            } else {
+                predictionText.textContent = "...";
+            }
+
+        } catch (e) {
+            console.error("Error API:", e);
+            predictionText.textContent = "API?";
+        }
+    }
+
+    async function main() {
+        await createHandLandmarker();
+        await startWebcam();
+    }
+
+    main();
+
+</script>
+
+</body>
+</html>
